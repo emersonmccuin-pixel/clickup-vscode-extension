@@ -1,0 +1,872 @@
+import * as vscode from 'vscode';
+import * as path from 'path';
+import * as fs from 'fs';
+import { ClickUpApi } from './clickupApi';
+import { TaskTreeProvider, TaskTreeItem } from './taskTreeProvider';
+import { ProjectTreeProvider, ProjectTreeItem } from './projectTreeProvider';
+import { TaskDetailPanel } from './taskDetailPanel';
+import { ProjectDetailPanel } from './projectDetailPanel';
+import { BoardViewPanel } from './boardViewPanel';
+import { WorkspaceMapping, ClickUpTimeEntry } from './types';
+
+// Track active time entries
+let activeTimeEntry: { taskId: string; teamId: string; startTime: number; taskName: string } | undefined;
+let timerStatusBarItem: vscode.StatusBarItem;
+let timerUpdateInterval: NodeJS.Timeout | undefined;
+
+interface ClickUpConfig extends WorkspaceMapping {
+  topPriorityTaskIds?: string[];
+}
+
+let api: ClickUpApi | undefined;
+let taskTreeProvider: TaskTreeProvider;
+let projectTreeProvider: ProjectTreeProvider;
+
+export function activate(context: vscode.ExtensionContext) {
+  console.log('ClickUp Workspace extension activated');
+
+  // Initialize project tree view
+  projectTreeProvider = new ProjectTreeProvider();
+  const projectTreeView = vscode.window.createTreeView('clickupProjects', {
+    treeDataProvider: projectTreeProvider
+  });
+  context.subscriptions.push(projectTreeView);
+
+  // Initialize task tree view with drag and drop
+  taskTreeProvider = new TaskTreeProvider();
+  const taskTreeView = vscode.window.createTreeView('clickupTasks', {
+    treeDataProvider: taskTreeProvider,
+    dragAndDropController: taskTreeProvider,
+    canSelectMany: true
+  });
+  context.subscriptions.push(taskTreeView);
+
+  // Set up callback to save top priority changes
+  taskTreeProvider.setOnTopPriorityChanged((ids) => {
+    saveTopPriorityTaskIds(ids);
+  });
+
+  // When a project is selected, update tasks view
+  projectTreeProvider.setOnProjectSelected((mapping) => {
+    taskTreeProvider.setMapping(mapping);
+    taskTreeProvider.refresh();
+  });
+
+  // Try to initialize API from settings
+  initializeApi();
+
+  // Load workspace mapping if it exists
+  loadWorkspaceConfig();
+
+  // Register commands
+  context.subscriptions.push(
+    vscode.commands.registerCommand('clickup.refresh', () => {
+      taskTreeProvider.refresh();
+    }),
+
+    vscode.commands.registerCommand('clickup.refreshProjects', () => {
+      projectTreeProvider.refresh();
+    }),
+
+    vscode.commands.registerCommand('clickup.setApiToken', async () => {
+      const token = await vscode.window.showInputBox({
+        prompt: 'Enter your ClickUp Personal API Token',
+        placeHolder: 'pk_...',
+        password: true
+      });
+
+      if (token) {
+        await vscode.workspace.getConfiguration('clickup').update('apiToken', token, vscode.ConfigurationTarget.Global);
+        initializeApi();
+        projectTreeProvider.refresh();
+        taskTreeProvider.refresh();
+        vscode.window.showInformationMessage('ClickUp API token saved!');
+      }
+    }),
+
+    // Select a project to view its tasks (without linking)
+    vscode.commands.registerCommand('clickup.selectProject', (item: ProjectTreeItem) => {
+      projectTreeProvider.selectProject(item);
+    }),
+
+    // Link/set project as default for this folder
+    vscode.commands.registerCommand('clickup.linkProject', async (item: ProjectTreeItem) => {
+      const workspaceFolders = vscode.workspace.workspaceFolders;
+      if (!workspaceFolders || workspaceFolders.length === 0) {
+        vscode.window.showErrorMessage('No folder open to link');
+        return;
+      }
+
+      // Check if there's already a linked project
+      const currentMapping = projectTreeProvider.getCurrentMapping();
+      if (currentMapping && (currentMapping.listId || currentMapping.spaceId)) {
+        const currentName = currentMapping.listName || currentMapping.spaceName || currentMapping.teamName;
+        const confirm = await vscode.window.showWarningMessage(
+          `This folder is already linked to "${currentName}". Replace with "${item.label}"?`,
+          { modal: true },
+          'Replace'
+        );
+        if (confirm !== 'Replace') {
+          return;
+        }
+      }
+
+      // Build mapping from the selected item
+      let mapping: WorkspaceMapping = {};
+
+      if (item.nodeType === 'list' && item.node.type === 'list') {
+        mapping = {
+          teamId: item.node.teamId,
+          teamName: item.node.teamName,
+          spaceId: item.node.spaceId,
+          spaceName: item.node.spaceName,
+          listId: item.node.id,
+          listName: item.node.name
+        };
+      } else if (item.nodeType === 'space' && item.node.type === 'space') {
+        mapping = {
+          teamId: item.node.teamId,
+          teamName: item.node.teamName,
+          spaceId: item.node.id,
+          spaceName: item.node.name
+        };
+      }
+
+      try {
+        await saveWorkspaceConfig(mapping);
+        projectTreeProvider.setCurrentMapping(mapping);
+        projectTreeProvider.refresh();
+        taskTreeProvider.setMapping(mapping);
+        taskTreeProvider.refresh();
+
+        const locationDesc = mapping.listName || mapping.spaceName || mapping.teamName;
+        vscode.window.showInformationMessage(`Linked folder to: ${locationDesc}`);
+      } catch (error: any) {
+        vscode.window.showErrorMessage(`Failed to link: ${error.message}`);
+      }
+    }),
+
+    vscode.commands.registerCommand('clickup.linkWorkspace', async () => {
+      if (!api) {
+        vscode.window.showErrorMessage('Please set your ClickUp API token first');
+        return;
+      }
+
+      try {
+        // Step 1: Select Team/Workspace
+        const teams = await api.getTeams();
+        const teamPick = await vscode.window.showQuickPick(
+          teams.map(t => ({ label: t.name, id: t.id })),
+          { placeHolder: 'Select a ClickUp Workspace' }
+        );
+        if (!teamPick) return;
+
+        // Step 2: Select Space
+        const spaces = await api.getSpaces(teamPick.id);
+        const spacePick = await vscode.window.showQuickPick(
+          [{ label: '(All spaces)', id: '' }, ...spaces.map(s => ({ label: s.name, id: s.id }))],
+          { placeHolder: 'Select a Space (or all)' }
+        );
+        if (!spacePick) return;
+
+        let mapping: WorkspaceMapping = {
+          teamId: teamPick.id,
+          teamName: teamPick.label
+        };
+
+        if (spacePick.id) {
+          mapping.spaceId = spacePick.id;
+          mapping.spaceName = spacePick.label;
+
+          // Step 3: Optionally select List
+          const lists = await api.getLists(spacePick.id);
+          const listPick = await vscode.window.showQuickPick(
+            [{ label: '(All lists in space)', id: '' }, ...lists.map(l => ({ label: l.name, id: l.id }))],
+            { placeHolder: 'Select a List (or all in space)' }
+          );
+          if (!listPick) return;
+
+          if (listPick.id) {
+            mapping.listId = listPick.id;
+            mapping.listName = listPick.label;
+          }
+        }
+
+        // Save mapping to .vscode/clickup.json (preserve top priority)
+        await saveWorkspaceConfig({ ...mapping });
+        projectTreeProvider.setCurrentMapping(mapping);
+        projectTreeProvider.refresh();
+        taskTreeProvider.setMapping(mapping);
+        taskTreeProvider.refresh();
+
+        const locationDesc = mapping.listName || mapping.spaceName || mapping.teamName;
+        vscode.window.showInformationMessage(`Workspace linked to: ${locationDesc}`);
+
+      } catch (error: any) {
+        vscode.window.showErrorMessage(`Error linking workspace: ${error.message}`);
+      }
+    }),
+
+    // Context menu commands for top priority
+    vscode.commands.registerCommand('clickup.addToTopPriority', (item: TaskTreeItem) => {
+      if (item.taskId) {
+        taskTreeProvider.addToTopPriority(item.taskId);
+      }
+    }),
+
+    vscode.commands.registerCommand('clickup.removeFromTopPriority', (item: TaskTreeItem) => {
+      if (item.taskId) {
+        taskTreeProvider.removeFromTopPriority(item.taskId);
+      }
+    }),
+
+    // Delete task(s)
+    vscode.commands.registerCommand('clickup.deleteTask', async (item: TaskTreeItem, selectedItems?: TaskTreeItem[]) => {
+      if (!api) {
+        vscode.window.showErrorMessage('API not initialized');
+        return;
+      }
+
+      // Handle multi-select
+      const items = selectedItems && selectedItems.length > 1
+        ? selectedItems.filter(i => i.itemType === 'task')
+        : (item.itemType === 'task' ? [item] : []);
+
+      if (items.length === 0) return;
+
+      const taskNames = items.map(i => i.label).join(', ');
+      const confirm = await vscode.window.showWarningMessage(
+        `Delete ${items.length} task(s)? ${taskNames}`,
+        { modal: true },
+        'Delete'
+      );
+
+      if (confirm === 'Delete') {
+        try {
+          for (const taskItem of items) {
+            await api.deleteTask(taskItem.taskId);
+            // Remove from top priority if it was there
+            taskTreeProvider.removeFromTopPriority(taskItem.taskId);
+          }
+          vscode.window.showInformationMessage(`Deleted ${items.length} task(s)`);
+          taskTreeProvider.refresh();
+        } catch (error: any) {
+          vscode.window.showErrorMessage(`Failed to delete: ${error.message}`);
+        }
+      }
+    }),
+
+    // Mark task as complete
+    vscode.commands.registerCommand('clickup.completeTask', async (item: TaskTreeItem, selectedItems?: TaskTreeItem[]) => {
+      if (!api) {
+        vscode.window.showErrorMessage('API not initialized');
+        return;
+      }
+
+      // Handle multi-select
+      const items = selectedItems && selectedItems.length > 1
+        ? selectedItems.filter(i => i.itemType === 'task')
+        : (item.itemType === 'task' ? [item] : []);
+
+      if (items.length === 0) return;
+
+      try {
+        for (const taskItem of items) {
+          await api.updateTaskStatus(taskItem.taskId, 'complete');
+        }
+        vscode.window.showInformationMessage(`Marked ${items.length} task(s) as complete`);
+        taskTreeProvider.refresh();
+      } catch (error: any) {
+        vscode.window.showErrorMessage(`Failed to complete: ${error.message}`);
+      }
+    }),
+
+    // Create new task
+    vscode.commands.registerCommand('clickup.createTask', async () => {
+      if (!api) {
+        vscode.window.showErrorMessage('Please set your ClickUp API token first');
+        return;
+      }
+
+      const mapping = taskTreeProvider.getMapping();
+      if (!mapping) {
+        vscode.window.showErrorMessage('Please select a project first');
+        return;
+      }
+
+      // Need a list ID to create a task
+      let listId = mapping.listId;
+
+      // If no list selected, ask user to pick one
+      if (!listId && mapping.spaceId) {
+        const lists = await api.getLists(mapping.spaceId);
+        const listPick = await vscode.window.showQuickPick(
+          lists.map(l => ({ label: l.name, id: l.id })),
+          { placeHolder: 'Select a list for the new task' }
+        );
+        if (!listPick) return;
+        listId = listPick.id;
+      }
+
+      if (!listId) {
+        vscode.window.showErrorMessage('Cannot create task: no list selected');
+        return;
+      }
+
+      const name = await vscode.window.showInputBox({
+        prompt: 'Task name',
+        placeHolder: 'Enter task name...'
+      });
+
+      if (!name) return;
+
+      const description = await vscode.window.showInputBox({
+        prompt: 'Task description (optional)',
+        placeHolder: 'Enter description...'
+      });
+
+      try {
+        const task = await api.createTask(listId, name, description);
+        vscode.window.showInformationMessage(`Created task: ${task.name}`);
+        taskTreeProvider.refresh();
+      } catch (error: any) {
+        vscode.window.showErrorMessage(`Failed to create task: ${error.message}`);
+      }
+    }),
+
+    // Show task detail panel
+    vscode.commands.registerCommand('clickup.showTaskDetail', async (item: TaskTreeItem) => {
+      if (!api || !item.task) {
+        return;
+      }
+
+      try {
+        // Fetch full task details (includes description)
+        const fullTask = await api.getTask(item.taskId);
+        const mapping = taskTreeProvider.getMapping();
+        TaskDetailPanel.createOrShow(fullTask, api, () => {
+          taskTreeProvider.refresh();
+        }, mapping?.spaceId);
+      } catch (error: any) {
+        vscode.window.showErrorMessage(`Failed to load task: ${error.message}`);
+      }
+    }),
+
+    // Show project detail panel
+    vscode.commands.registerCommand('clickup.showProjectDetail', async (item: ProjectTreeItem) => {
+      if (!api) {
+        vscode.window.showErrorMessage('API not initialized');
+        return;
+      }
+
+      // Get list ID based on item type
+      let listId: string | undefined;
+      if (item.nodeType === 'list') {
+        listId = item.nodeId;
+      } else if (item.nodeType === 'linked-header') {
+        listId = item.nodeId;
+      }
+
+      if (!listId) {
+        vscode.window.showErrorMessage('Can only view details for lists');
+        return;
+      }
+
+      try {
+        const list = await api.getList(listId);
+        ProjectDetailPanel.createOrShow(list, api, () => {
+          projectTreeProvider.refresh();
+        });
+      } catch (error: any) {
+        vscode.window.showErrorMessage(`Failed to load project: ${error.message}`);
+      }
+    }),
+
+    // Unlink project from folder
+    vscode.commands.registerCommand('clickup.unlinkProject', async () => {
+      const currentMapping = projectTreeProvider.getCurrentMapping();
+      if (!currentMapping) {
+        vscode.window.showInformationMessage('No project is linked to this folder');
+        return;
+      }
+
+      const linkedName = currentMapping.listName || currentMapping.spaceName || 'this project';
+      const confirm = await vscode.window.showWarningMessage(
+        `Unlink "${linkedName}" from this folder?`,
+        { modal: true },
+        'Unlink'
+      );
+
+      if (confirm === 'Unlink') {
+        try {
+          await clearWorkspaceConfig();
+          projectTreeProvider.setCurrentMapping(undefined);
+          taskTreeProvider.setMapping(undefined);
+          taskTreeProvider.setTopPriorityTaskIds([]);
+          projectTreeProvider.refresh();
+          taskTreeProvider.refresh();
+          vscode.window.showInformationMessage('Project unlinked from folder');
+        } catch (error: any) {
+          vscode.window.showErrorMessage(`Failed to unlink: ${error.message}`);
+        }
+      }
+    }),
+
+    // Create new list (project)
+    vscode.commands.registerCommand('clickup.createProject', async () => {
+      if (!api) {
+        vscode.window.showErrorMessage('Please set your ClickUp API token first');
+        return;
+      }
+
+      try {
+        // Step 1: Select Team
+        const teams = await api.getTeams();
+        const teamPick = await vscode.window.showQuickPick(
+          teams.map(t => ({ label: t.name, id: t.id })),
+          { placeHolder: 'Select a Workspace' }
+        );
+        if (!teamPick) return;
+
+        // Step 2: Select Space
+        const spaces = await api.getSpaces(teamPick.id);
+        const spacePick = await vscode.window.showQuickPick(
+          spaces.map(s => ({ label: s.name, id: s.id })),
+          { placeHolder: 'Select a Space for the new list' }
+        );
+        if (!spacePick) return;
+
+        // Step 3: Enter list name
+        const name = await vscode.window.showInputBox({
+          prompt: 'List name',
+          placeHolder: 'Enter new list name...'
+        });
+        if (!name) return;
+
+        const list = await api.createList(spacePick.id, name);
+        vscode.window.showInformationMessage(`Created list: ${list.name}`);
+        projectTreeProvider.refresh();
+      } catch (error: any) {
+        vscode.window.showErrorMessage(`Failed to create list: ${error.message}`);
+      }
+    }),
+
+    // Collapse all projects
+    vscode.commands.registerCommand('clickup.collapseAllProjects', () => {
+      vscode.commands.executeCommand('workbench.actions.treeView.clickupProjects.collapseAll');
+    }),
+
+    // Search tasks
+    vscode.commands.registerCommand('clickup.searchTasks', async () => {
+      const query = await vscode.window.showInputBox({
+        prompt: 'Search tasks',
+        placeHolder: 'Enter search term...',
+        value: taskTreeProvider.getSearchFilter()
+      });
+
+      if (query !== undefined) {
+        taskTreeProvider.setSearchFilter(query);
+      }
+    }),
+
+    // Clear search
+    vscode.commands.registerCommand('clickup.clearSearch', () => {
+      taskTreeProvider.setSearchFilter('');
+    }),
+
+    // Open board view
+    vscode.commands.registerCommand('clickup.openBoardView', () => {
+      if (!api) {
+        vscode.window.showErrorMessage('Please set your ClickUp API token first');
+        return;
+      }
+
+      const mapping = taskTreeProvider.getMapping();
+      if (!mapping) {
+        vscode.window.showErrorMessage('Please select a project first');
+        return;
+      }
+
+      BoardViewPanel.createOrShow(api, mapping, () => {
+        taskTreeProvider.refresh();
+      });
+    }),
+
+    // Start timer
+    vscode.commands.registerCommand('clickup.startTimer', async (item: TaskTreeItem) => {
+      if (!api || !item.taskId) {
+        vscode.window.showErrorMessage('Cannot start timer');
+        return;
+      }
+
+      const mapping = projectTreeProvider.getCurrentMapping();
+      if (!mapping?.teamId) {
+        vscode.window.showErrorMessage('No workspace linked. Please link a ClickUp project first.');
+        return;
+      }
+
+      if (activeTimeEntry) {
+        const confirm = await vscode.window.showWarningMessage(
+          'A timer is already running. Stop it and start a new one?',
+          'Yes', 'No'
+        );
+        if (confirm !== 'Yes') return;
+
+        // Stop the existing timer
+        await stopCurrentTimer();
+      }
+
+      try {
+        const taskName = item.task?.name || 'Task';
+        await api.startTimeTracking(mapping.teamId, item.taskId);
+        activeTimeEntry = {
+          taskId: item.taskId,
+          teamId: mapping.teamId,
+          startTime: Date.now(),
+          taskName
+        };
+
+        updateTimerStatusBar(taskName);
+        vscode.window.showInformationMessage(`Timer started for: ${taskName}`);
+      } catch (error: any) {
+        vscode.window.showErrorMessage(`Failed to start timer: ${error.message}`);
+      }
+    }),
+
+    // Stop timer
+    vscode.commands.registerCommand('clickup.stopTimer', async () => {
+      if (!activeTimeEntry) {
+        vscode.window.showInformationMessage('No timer is running');
+        return;
+      }
+
+      await stopCurrentTimer();
+      vscode.window.showInformationMessage('Timer stopped');
+    }),
+
+    // Log time manually
+    vscode.commands.registerCommand('clickup.logTime', async (item: TaskTreeItem) => {
+      if (!api || !item.taskId) {
+        vscode.window.showErrorMessage('Cannot log time');
+        return;
+      }
+
+      const timeStr = await vscode.window.showInputBox({
+        prompt: 'Enter time spent (e.g., "1h 30m", "45m", "2h")',
+        placeHolder: '1h 30m'
+      });
+
+      if (!timeStr) return;
+
+      const duration = parseTimeString(timeStr);
+      if (!duration) {
+        vscode.window.showErrorMessage('Invalid time format. Use formats like "1h 30m", "45m", "2h"');
+        return;
+      }
+
+      try {
+        await api.addTimeEntry(item.taskId, duration);
+        vscode.window.showInformationMessage(`Logged ${timeStr} to: ${item.task?.name || item.taskId}`);
+        taskTreeProvider.refresh();
+      } catch (error: any) {
+        vscode.window.showErrorMessage(`Failed to log time: ${error.message}`);
+      }
+    }),
+
+    // Link Jira ticket
+    vscode.commands.registerCommand('clickup.linkJiraTicket', async (item: TaskTreeItem) => {
+      if (!api || !item.taskId || !item.task) {
+        vscode.window.showErrorMessage('Cannot link Jira ticket');
+        return;
+      }
+
+      const jiraTicket = await vscode.window.showInputBox({
+        prompt: 'Enter Jira ticket ID (e.g., NT-1234)',
+        placeHolder: 'NT-1234'
+      });
+
+      if (!jiraTicket) return;
+
+      // Add Jira reference to task description
+      const currentDesc = item.task.description || '';
+      const jiraPattern = /JIRA:\s*[\w-]+/i;
+      let newDesc: string;
+
+      if (jiraPattern.test(currentDesc)) {
+        newDesc = currentDesc.replace(jiraPattern, `JIRA: ${jiraTicket}`);
+      } else {
+        newDesc = currentDesc ? `${currentDesc}\n\nJIRA: ${jiraTicket}` : `JIRA: ${jiraTicket}`;
+      }
+
+      try {
+        await api.updateTask(item.taskId, { description: newDesc });
+        vscode.window.showInformationMessage(`Linked to Jira: ${jiraTicket}`);
+        taskTreeProvider.refresh();
+      } catch (error: any) {
+        vscode.window.showErrorMessage(`Failed to link Jira ticket: ${error.message}`);
+      }
+    }),
+
+    // Open Jira ticket
+    vscode.commands.registerCommand('clickup.openJiraTicket', async (item: TaskTreeItem) => {
+      if (!item.task?.description) {
+        vscode.window.showInformationMessage('No Jira ticket linked to this task');
+        return;
+      }
+
+      const jiraMatch = item.task.description.match(/JIRA:\s*([\w-]+)/i);
+      if (!jiraMatch) {
+        vscode.window.showInformationMessage('No Jira ticket found in task description');
+        return;
+      }
+
+      const jiraTicket = jiraMatch[1];
+      // Default to Atlassian URL pattern - user can configure this
+      const jiraUrl = `https://haasalert.atlassian.net/browse/${jiraTicket}`;
+      vscode.env.openExternal(vscode.Uri.parse(jiraUrl));
+    }),
+
+    // Watch for configuration changes
+    vscode.workspace.onDidChangeConfiguration(e => {
+      if (e.affectsConfiguration('clickup.apiToken')) {
+        initializeApi();
+        projectTreeProvider.refresh();
+        taskTreeProvider.refresh();
+      }
+    }),
+
+    // Watch for workspace folder changes
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      loadWorkspaceConfig();
+      projectTreeProvider.refresh();
+      taskTreeProvider.refresh();
+    })
+  );
+}
+
+function initializeApi() {
+  const token = vscode.workspace.getConfiguration('clickup').get<string>('apiToken');
+
+  if (token && token.startsWith('pk_')) {
+    api = new ClickUpApi(token);
+    projectTreeProvider.setApi(api);
+    taskTreeProvider.setApi(api);
+  } else {
+    api = undefined;
+  }
+}
+
+function getClickUpConfigPath(): string | undefined {
+  const workspaceFolders = vscode.workspace.workspaceFolders;
+  if (!workspaceFolders || workspaceFolders.length === 0) {
+    return undefined;
+  }
+
+  return path.join(workspaceFolders[0].uri.fsPath, '.vscode', 'clickup.json');
+}
+
+function loadWorkspaceConfig() {
+  const configPath = getClickUpConfigPath();
+  if (!configPath) {
+    projectTreeProvider.setCurrentMapping(undefined);
+    taskTreeProvider.setMapping(undefined);
+    taskTreeProvider.setTopPriorityTaskIds([]);
+    return;
+  }
+
+  try {
+    if (fs.existsSync(configPath)) {
+      const content = fs.readFileSync(configPath, 'utf8');
+      const config = JSON.parse(content) as ClickUpConfig;
+
+      // Set mapping on both providers
+      projectTreeProvider.setCurrentMapping(config);
+      taskTreeProvider.setMapping(config);
+
+      // Set top priority task IDs
+      taskTreeProvider.setTopPriorityTaskIds(config.topPriorityTaskIds || []);
+    } else {
+      projectTreeProvider.setCurrentMapping(undefined);
+      taskTreeProvider.setMapping(undefined);
+      taskTreeProvider.setTopPriorityTaskIds([]);
+    }
+  } catch (error) {
+    console.error('Error loading clickup.json:', error);
+    projectTreeProvider.setCurrentMapping(undefined);
+    taskTreeProvider.setMapping(undefined);
+    taskTreeProvider.setTopPriorityTaskIds([]);
+  }
+}
+
+async function saveWorkspaceConfig(mapping: WorkspaceMapping): Promise<void> {
+  const configPath = getClickUpConfigPath();
+  if (!configPath) {
+    throw new Error('No workspace folder open');
+  }
+
+  const vscodePath = path.dirname(configPath);
+
+  // Create .vscode folder if it doesn't exist
+  if (!fs.existsSync(vscodePath)) {
+    fs.mkdirSync(vscodePath, { recursive: true });
+  }
+
+  // Load existing config to preserve top priority
+  let existingConfig: ClickUpConfig = {};
+  if (fs.existsSync(configPath)) {
+    try {
+      existingConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    } catch {
+      // Ignore parse errors
+    }
+  }
+
+  const config: ClickUpConfig = {
+    ...mapping,
+    topPriorityTaskIds: existingConfig.topPriorityTaskIds || []
+  };
+
+  fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
+}
+
+function saveTopPriorityTaskIds(ids: string[]): void {
+  const configPath = getClickUpConfigPath();
+  if (!configPath || !fs.existsSync(configPath)) {
+    return;
+  }
+
+  try {
+    const content = fs.readFileSync(configPath, 'utf8');
+    const config = JSON.parse(content) as ClickUpConfig;
+    config.topPriorityTaskIds = ids;
+    fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
+  } catch (error) {
+    console.error('Error saving top priority task IDs:', error);
+  }
+}
+
+async function clearWorkspaceConfig(): Promise<void> {
+  const configPath = getClickUpConfigPath();
+  if (!configPath) {
+    throw new Error('No workspace folder open');
+  }
+
+  if (fs.existsSync(configPath)) {
+    fs.unlinkSync(configPath);
+  }
+}
+
+// Timer helper functions
+function parseTimeString(timeStr: string): number | null {
+  const hourMatch = timeStr.match(/(\d+)\s*h/i);
+  const minMatch = timeStr.match(/(\d+)\s*m/i);
+
+  let totalMs = 0;
+
+  if (hourMatch) {
+    totalMs += parseInt(hourMatch[1]) * 60 * 60 * 1000;
+  }
+
+  if (minMatch) {
+    totalMs += parseInt(minMatch[1]) * 60 * 1000;
+  }
+
+  // If no pattern matched, try to parse as minutes
+  if (!hourMatch && !minMatch) {
+    const numOnly = parseInt(timeStr);
+    if (!isNaN(numOnly)) {
+      totalMs = numOnly * 60 * 1000; // Treat as minutes
+    }
+  }
+
+  return totalMs > 0 ? totalMs : null;
+}
+
+async function stopCurrentTimer(): Promise<void> {
+  if (!activeTimeEntry || !api) return;
+
+  // Calculate elapsed time for the message
+  const elapsed = Date.now() - activeTimeEntry.startTime;
+  const totalMinutes = Math.floor(elapsed / (1000 * 60));
+  const hours = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+  const timeStr = hours > 0 ? `${hours}h ${mins}m` : `${mins}m`;
+  const taskName = activeTimeEntry.taskName;
+
+  try {
+    await api.stopTimeTracking(activeTimeEntry.teamId);
+    vscode.window.showInformationMessage(`Timer stopped: ${taskName} (${timeStr})`);
+  } catch (error) {
+    console.error('Error stopping timer:', error);
+  }
+
+  // Clean up interval
+  if (timerUpdateInterval) {
+    clearInterval(timerUpdateInterval);
+    timerUpdateInterval = undefined;
+  }
+
+  activeTimeEntry = undefined;
+  if (timerStatusBarItem) {
+    timerStatusBarItem.hide();
+  }
+}
+
+function updateTimerStatusBar(taskName: string): void {
+  // Clear any existing interval
+  if (timerUpdateInterval) {
+    clearInterval(timerUpdateInterval);
+    timerUpdateInterval = undefined;
+  }
+
+  if (!timerStatusBarItem) {
+    timerStatusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
+    timerStatusBarItem.command = 'clickup.stopTimer';
+  }
+
+  // Format elapsed time
+  const formatElapsed = (): string => {
+    if (!activeTimeEntry) return '0m';
+    const elapsed = Date.now() - activeTimeEntry.startTime;
+    const totalSeconds = Math.floor(elapsed / 1000);
+    const hours = Math.floor(totalSeconds / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = totalSeconds % 60;
+
+    if (hours > 0) {
+      return `${hours}h ${minutes}m`;
+    } else if (minutes > 0) {
+      return `${minutes}m ${seconds}s`;
+    } else {
+      return `${seconds}s`;
+    }
+  };
+
+  // Truncate task name if too long
+  const displayName = taskName.length > 25 ? taskName.substring(0, 22) + '...' : taskName;
+
+  // Show immediately with 0s
+  timerStatusBarItem.text = `$(clock) ${displayName} - ${formatElapsed()}`;
+  timerStatusBarItem.tooltip = `Timer running: ${taskName}\nClick to stop`;
+  timerStatusBarItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
+  timerStatusBarItem.show();
+
+  // Update timer display every 10 seconds
+  timerUpdateInterval = setInterval(() => {
+    if (!activeTimeEntry) {
+      if (timerUpdateInterval) {
+        clearInterval(timerUpdateInterval);
+        timerUpdateInterval = undefined;
+      }
+      return;
+    }
+    timerStatusBarItem.text = `$(clock) ${displayName} - ${formatElapsed()}`;
+  }, 10000);
+}
+
+export function deactivate() {
+  // Stop any running timer
+  if (activeTimeEntry) {
+    stopCurrentTimer();
+  }
+}

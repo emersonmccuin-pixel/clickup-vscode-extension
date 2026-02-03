@@ -1,0 +1,276 @@
+{
+  "name": "clickup-workspace",
+  "displayName": "ClickUp Workspace",
+  "description": "Connect VS Code workspaces to ClickUp projects - see tasks when you open a folder",
+  "version": "0.1.0",
+  "publisher": "emerson-mccuin",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "clickup",
+          "title": "ClickUp",
+          "icon": "resources/clickup.svg"
+        }
+      ]
+    },
+    "views": {
+      "clickup": [
+        {
+          "id": "clickupProjects",
+          "name": "Projects"
+        },
+        {
+          "id": "clickupTasks",
+          "name": "Tasks"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "clickup.refresh",
+        "title": "Refresh Tasks",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "clickup.linkWorkspace",
+        "title": "Link Workspace to ClickUp"
+      },
+      {
+        "command": "clickup.setApiToken",
+        "title": "Set ClickUp API Token"
+      },
+      {
+        "command": "clickup.addToTopPriority",
+        "title": "Add to Top Priority",
+        "icon": "$(star-add)"
+      },
+      {
+        "command": "clickup.removeFromTopPriority",
+        "title": "Remove from Top Priority",
+        "icon": "$(star-delete)"
+      },
+      {
+        "command": "clickup.createTask",
+        "title": "Create Task",
+        "icon": "$(add)"
+      },
+      {
+        "command": "clickup.deleteTask",
+        "title": "Delete Task",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "clickup.completeTask",
+        "title": "Mark Complete",
+        "icon": "$(check)"
+      },
+      {
+        "command": "clickup.selectProject",
+        "title": "View Tasks"
+      },
+      {
+        "command": "clickup.linkProject",
+        "title": "Set as Default for This Folder",
+        "icon": "$(pin)"
+      },
+      {
+        "command": "clickup.unlinkProject",
+        "title": "Unlink from This Folder",
+        "icon": "$(pinned-dirty)"
+      },
+      {
+        "command": "clickup.createProject",
+        "title": "Create List",
+        "icon": "$(new-folder)"
+      },
+      {
+        "command": "clickup.showProjectDetail",
+        "title": "Project Details"
+      },
+      {
+        "command": "clickup.refreshProjects",
+        "title": "Refresh Projects",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "clickup.collapseAllProjects",
+        "title": "Collapse All",
+        "icon": "$(collapse-all)"
+      },
+      {
+        "command": "clickup.searchTasks",
+        "title": "Search Tasks",
+        "icon": "$(search)"
+      },
+      {
+        "command": "clickup.clearSearch",
+        "title": "Clear Search",
+        "icon": "$(close)"
+      },
+      {
+        "command": "clickup.startTimer",
+        "title": "Start Timer",
+        "icon": "$(play)"
+      },
+      {
+        "command": "clickup.stopTimer",
+        "title": "Stop Timer",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "clickup.logTime",
+        "title": "Log Time",
+        "icon": "$(clock)"
+      },
+      {
+        "command": "clickup.openBoardView",
+        "title": "Open Board View",
+        "icon": "$(layout)"
+      },
+      {
+        "command": "clickup.linkJiraTicket",
+        "title": "Link Jira Ticket"
+      },
+      {
+        "command": "clickup.openJiraTicket",
+        "title": "Open Jira Ticket",
+        "icon": "$(link-external)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "clickup.createProject",
+          "when": "view == clickupProjects",
+          "group": "navigation@1"
+        },
+        {
+          "command": "clickup.collapseAllProjects",
+          "when": "view == clickupProjects",
+          "group": "navigation@2"
+        },
+        {
+          "command": "clickup.refreshProjects",
+          "when": "view == clickupProjects",
+          "group": "navigation@3"
+        },
+        {
+          "command": "clickup.searchTasks",
+          "when": "view == clickupTasks",
+          "group": "navigation@1"
+        },
+        {
+          "command": "clickup.openBoardView",
+          "when": "view == clickupTasks",
+          "group": "navigation@2"
+        },
+        {
+          "command": "clickup.createTask",
+          "when": "view == clickupTasks",
+          "group": "navigation@3"
+        },
+        {
+          "command": "clickup.refresh",
+          "when": "view == clickupTasks",
+          "group": "navigation@4"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "clickup.linkProject",
+          "when": "view == clickupProjects && viewItem == project",
+          "group": "inline"
+        },
+        {
+          "command": "clickup.unlinkProject",
+          "when": "view == clickupProjects && viewItem == linkedProjectHeader",
+          "group": "inline"
+        },
+        {
+          "command": "clickup.showProjectDetail",
+          "when": "view == clickupProjects && viewItem =~ /project|linkedProject|linkedProjectHeader/",
+          "group": "1_actions"
+        },
+        {
+          "command": "clickup.addToTopPriority",
+          "when": "view == clickupTasks && viewItem == task",
+          "group": "inline"
+        },
+        {
+          "command": "clickup.removeFromTopPriority",
+          "when": "view == clickupTasks && viewItem == topPriorityTask",
+          "group": "inline"
+        },
+        {
+          "command": "clickup.startTimer",
+          "when": "view == clickupTasks && viewItem =~ /task|topPriorityTask|subtask/",
+          "group": "1_actions@1"
+        },
+        {
+          "command": "clickup.logTime",
+          "when": "view == clickupTasks && viewItem =~ /task|topPriorityTask|subtask/",
+          "group": "1_actions@2"
+        },
+        {
+          "command": "clickup.completeTask",
+          "when": "view == clickupTasks && viewItem =~ /task|topPriorityTask|subtask/",
+          "group": "1_actions@3"
+        },
+        {
+          "command": "clickup.linkJiraTicket",
+          "when": "view == clickupTasks && viewItem =~ /task|topPriorityTask|subtask/",
+          "group": "2_integrations"
+        },
+        {
+          "command": "clickup.openJiraTicket",
+          "when": "view == clickupTasks && viewItem =~ /task|topPriorityTask|subtask/",
+          "group": "2_integrations"
+        },
+        {
+          "command": "clickup.deleteTask",
+          "when": "view == clickupTasks && viewItem =~ /task|topPriorityTask/",
+          "group": "3_destructive"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "ClickUp",
+      "properties": {
+        "clickup.apiToken": {
+          "type": "string",
+          "default": "",
+          "description": "Your ClickUp Personal API Token (starts with pk_)"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "lint": "eslint src --ext ts"
+  },
+  "devDependencies": {
+    "@types/node": "^20.10.0",
+    "@types/vscode": "^1.85.0",
+    "@typescript-eslint/eslint-plugin": "^6.0.0",
+    "@typescript-eslint/parser": "^6.0.0",
+    "eslint": "^8.0.0",
+    "typescript": "^5.3.0"
+  },
+  "dependencies": {
+    "axios": "^1.6.0",
+    "dotenv": "^16.3.0"
+  }
+}
