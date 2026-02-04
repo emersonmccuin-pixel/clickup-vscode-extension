@@ -155,6 +155,10 @@ export class ClickUpApi {
           body: { tid: taskId }
         });
         const errMsg = error.response.data?.err || error.response.data?.error || error.response.data?.message || error.message;
+        const ecode = error.response.data?.ECODE;
+        if (ecode === 'TIMEENTRY_053') {
+          throw new Error('No access to time tracking for this task. Check if time tracking is enabled for this Space.');
+        }
         throw new Error(errMsg);
       }
       throw error;

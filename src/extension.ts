@@ -517,11 +517,16 @@ export function activate(context: vscode.ExtensionContext) {
       }
 
       try {
-        const taskName = item.task?.name || 'Task';
-        await api.startTimeTracking(mapping.teamId, item.taskId);
+        // Fetch fresh task details to get the task's actual team_id
+        const taskDetails = await api.getTask(item.taskId) as any;
+        const taskTeamId = taskDetails?.team_id || mapping.teamId;
+        const taskName = taskDetails?.name || item.task?.name || 'Task';
+
+        console.log(`Starting timer - Task: "${taskName}" in team: ${taskTeamId}`);
+        await api.startTimeTracking(taskTeamId, item.taskId);
         activeTimeEntry = {
           taskId: item.taskId,
-          teamId: mapping.teamId,
+          teamId: taskTeamId,
           startTime: Date.now(),
           taskName
         };
@@ -529,6 +534,8 @@ export function activate(context: vscode.ExtensionContext) {
         updateTimerStatusBar(taskName);
         vscode.window.showInformationMessage(`Timer started for: ${taskName}`);
       } catch (error: any) {
+        const listName = item.task?.list?.name || 'Unknown list';
+        console.error(`Timer failed - Task: "${item.task?.name}" in List: "${listName}" (${item.task?.list?.id})`);
         vscode.window.showErrorMessage(`Failed to start timer: ${error.message}`);
       }
     }),
