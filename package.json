@@ -146,6 +146,16 @@
         "command": "clickup.openJiraTicket",
         "title": "Open Jira Ticket",
         "icon": "$(link-external)"
+      },
+      {
+        "command": "clickup.openFolder",
+        "title": "Open Linked Folder",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "clickup.openFolderNewWindow",
+        "title": "Open Linked Folder in New Window",
+        "icon": "$(empty-window)"
       }
     ],
     "menus": {
@@ -193,6 +203,11 @@
           "group": "inline"
         },
         {
+          "command": "clickup.openFolder",
+          "when": "view == clickupProjects && viewItem =~ /project|linkedProject|linkedProjectHeader/",
+          "group": "inline"
+        },
+        {
           "command": "clickup.unlinkProject",
           "when": "view == clickupProjects && viewItem == linkedProjectHeader",
           "group": "inline"
@@ -201,6 +216,16 @@
           "command": "clickup.showProjectDetail",
           "when": "view == clickupProjects && viewItem =~ /project|linkedProject|linkedProjectHeader/",
           "group": "1_actions"
+        },
+        {
+          "command": "clickup.openFolder",
+          "when": "view == clickupProjects && viewItem =~ /project|linkedProject|linkedProjectHeader/",
+          "group": "2_folder"
+        },
+        {
+          "command": "clickup.openFolderNewWindow",
+          "when": "view == clickupProjects && viewItem =~ /project|linkedProject|linkedProjectHeader/",
+          "group": "2_folder"
         },
         {
           "command": "clickup.addToTopPriority",

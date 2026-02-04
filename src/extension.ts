@@ -21,9 +21,58 @@ interface ClickUpConfig extends WorkspaceMapping {
 let api: ClickUpApi | undefined;
 let taskTreeProvider: TaskTreeProvider;
 let projectTreeProvider: ProjectTreeProvider;
+let extensionContext: vscode.ExtensionContext;
+
+// Folder mappings: ClickUp project ID -> local folder path
+interface FolderMappings {
+  [clickupId: string]: string;
+}
+
+function getFolderMappings(): FolderMappings {
+  return extensionContext.globalState.get<FolderMappings>('clickup.folderMappings', {});
+}
+
+async function saveFolderMapping(clickupId: string, folderPath: string): Promise<void> {
+  const mappings = getFolderMappings();
+  mappings[clickupId] = folderPath;
+  await extensionContext.globalState.update('clickup.folderMappings', mappings);
+}
+
+async function removeFolderMapping(clickupId: string): Promise<void> {
+  const mappings = getFolderMappings();
+  delete mappings[clickupId];
+  await extensionContext.globalState.update('clickup.folderMappings', mappings);
+}
+
+function getFolderForProject(clickupId: string): string | undefined {
+  const mappings = getFolderMappings();
+  return mappings[clickupId];
+}
+
+function getClickupIdFromProjectItem(item: ProjectTreeItem): string | undefined {
+  // For linked-header, use the nodeId directly
+  if (item.nodeType === 'linked-header') {
+    return item.nodeId;
+  }
+
+  // For list items, use the list ID
+  if (item.nodeType === 'list') {
+    return item.nodeId;
+  }
+
+  // For space items, use the space ID
+  if (item.nodeType === 'space') {
+    return item.nodeId;
+  }
+
+  return undefined;
+}
 
 export function activate(context: vscode.ExtensionContext) {
   console.log('ClickUp Workspace extension activated');
+
+  // Store context for global state access
+  extensionContext = context;
 
   // Initialize project tree view
   projectTreeProvider = new ProjectTreeProvider();
@@ -149,6 +198,12 @@ export function activate(context: vscode.ExtensionContext) {
         await fetchAndSetStatuses(mapping);
         taskTreeProvider.refresh();
 
+        // Save reverse mapping (ClickUp ID -> folder path) for "Open Folder" feature
+        const clickupId = mapping.listId || mapping.spaceId;
+        if (clickupId && workspaceFolders[0]) {
+          await saveFolderMapping(clickupId, workspaceFolders[0].uri.fsPath);
+        }
+
         const locationDesc = mapping.listName || mapping.spaceName || mapping.teamName;
         vscode.window.showInformationMessage(`Linked folder to: ${locationDesc}`);
       } catch (error: any) {
@@ -209,6 +264,13 @@ export function activate(context: vscode.ExtensionContext) {
         taskTreeProvider.setMapping(mapping);
         await fetchAndSetStatuses(mapping);
         taskTreeProvider.refresh();
+
+        // Save reverse mapping (ClickUp ID -> folder path) for "Open Folder" feature
+        const workspaceFolders = vscode.workspace.workspaceFolders;
+        const clickupId = mapping.listId || mapping.spaceId;
+        if (clickupId && workspaceFolders && workspaceFolders[0]) {
+          await saveFolderMapping(clickupId, workspaceFolders[0].uri.fsPath);
+        }
 
         const locationDesc = mapping.listName || mapping.spaceName || mapping.teamName;
         vscode.window.showInformationMessage(`Workspace linked to: ${locationDesc}`);
@@ -453,6 +515,12 @@ export function activate(context: vscode.ExtensionContext) {
 
       if (confirm === 'Unlink') {
         try {
+          // Remove reverse mapping before clearing config
+          const clickupId = currentMapping.listId || currentMapping.spaceId;
+          if (clickupId) {
+            await removeFolderMapping(clickupId);
+          }
+
           await clearWorkspaceConfig();
           projectTreeProvider.setCurrentMapping(undefined);
           taskTreeProvider.setMapping(undefined);
@@ -685,6 +753,58 @@ export function activate(context: vscode.ExtensionContext) {
       // Default to Atlassian URL pattern - user can configure this
       const jiraUrl = `https://haasalert.atlassian.net/browse/${jiraTicket}`;
       vscode.env.openExternal(vscode.Uri.parse(jiraUrl));
+    }),
+
+    // Open linked folder (same window)
+    vscode.commands.registerCommand('clickup.openFolder', async (item: ProjectTreeItem) => {
+      const clickupId = getClickupIdFromProjectItem(item);
+      if (!clickupId) {
+        vscode.window.showErrorMessage('Cannot determine project ID');
+        return;
+      }
+
+      const folderPath = getFolderForProject(clickupId);
+      if (!folderPath) {
+        vscode.window.showInformationMessage(
+          `No folder linked to "${item.label}". Link a folder first by opening it and using "Set as Default for This Folder".`
+        );
+        return;
+      }
+
+      // Check if folder exists
+      if (!fs.existsSync(folderPath)) {
+        vscode.window.showErrorMessage(`Linked folder no longer exists: ${folderPath}`);
+        return;
+      }
+
+      const folderUri = vscode.Uri.file(folderPath);
+      vscode.commands.executeCommand('vscode.openFolder', folderUri, { forceNewWindow: false });
+    }),
+
+    // Open linked folder (new window)
+    vscode.commands.registerCommand('clickup.openFolderNewWindow', async (item: ProjectTreeItem) => {
+      const clickupId = getClickupIdFromProjectItem(item);
+      if (!clickupId) {
+        vscode.window.showErrorMessage('Cannot determine project ID');
+        return;
+      }
+
+      const folderPath = getFolderForProject(clickupId);
+      if (!folderPath) {
+        vscode.window.showInformationMessage(
+          `No folder linked to "${item.label}". Link a folder first by opening it and using "Set as Default for This Folder".`
+        );
+        return;
+      }
+
+      // Check if folder exists
+      if (!fs.existsSync(folderPath)) {
+        vscode.window.showErrorMessage(`Linked folder no longer exists: ${folderPath}`);
+        return;
+      }
+
+      const folderUri = vscode.Uri.file(folderPath);
+      vscode.commands.executeCommand('vscode.openFolder', folderUri, { forceNewWindow: true });
     }),
 
     // Watch for configuration changes

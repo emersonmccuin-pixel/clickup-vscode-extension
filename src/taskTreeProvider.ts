@@ -284,7 +284,8 @@ export class TaskTreeProvider implements vscode.TreeDataProvider<TaskTreeItem>, 
 
       // Create status sections for ALL statuses (not just ones with tasks)
       // Filter out 'closed' type statuses since we're showing open tasks
-      const openStatuses = this.statuses.filter(s => s.type !== 'closed');
+      // Reverse order so "in progress" appears at top, backlog items at bottom
+      const openStatuses = this.statuses.filter(s => s.type !== 'closed').reverse();
 
       if (openStatuses.length > 0) {
         // Use the ordered statuses from ClickUp

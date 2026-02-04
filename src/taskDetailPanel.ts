@@ -75,16 +75,21 @@ export class TaskDetailPanel {
 
   private async _loadStatusesAndUpdate() {
     // Try to load statuses from space
+    // Reverse order so "in progress" appears first in dropdown
     if (this._spaceId) {
       try {
         const space = await this._api.getSpace(this._spaceId);
-        this._statuses = space.statuses.map(s => s.status);
+        // Filter out closed statuses and reverse order
+        this._statuses = space.statuses
+          .filter(s => s.type !== 'closed')
+          .map(s => s.status)
+          .reverse();
       } catch {
-        // Fallback to default statuses
-        this._statuses = ['to do', 'in progress', 'complete'];
+        // Fallback to default statuses (already reversed)
+        this._statuses = ['in progress', 'to do'];
       }
     } else {
-      this._statuses = ['to do', 'in progress', 'complete'];
+      this._statuses = ['in progress', 'to do'];
     }
 
     // Ensure current task status is in the list

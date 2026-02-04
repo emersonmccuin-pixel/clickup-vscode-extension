@@ -75,17 +75,22 @@ export class BoardViewPanel {
       }
 
       // Get statuses from space if available
+      // Reverse order so "in progress" appears at left, backlog items at right
       let statuses: string[] = [];
       if (this._mapping.spaceId) {
         try {
           const space = await this._api.getSpace(this._mapping.spaceId);
-          statuses = space.statuses.map(s => s.status);
+          // Filter out closed statuses and reverse order
+          statuses = space.statuses
+            .filter(s => s.type !== 'closed')
+            .map(s => s.status)
+            .reverse();
         } catch {
-          // Fallback to extracting from tasks
-          statuses = [...new Set(tasks.map(t => t.status.status))];
+          // Fallback to extracting from tasks (already excludes closed since we fetch open tasks)
+          statuses = [...new Set(tasks.map(t => t.status.status))].reverse();
         }
       } else {
-        statuses = [...new Set(tasks.map(t => t.status.status))];
+        statuses = [...new Set(tasks.map(t => t.status.status))].reverse();
       }
 
       this._panel.webview.html = this._getHtmlContent(tasks, statuses);
