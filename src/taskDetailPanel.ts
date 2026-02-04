@@ -34,6 +34,12 @@ export class TaskDetailPanel {
           case 'openJira':
             await this._openJiraTicket();
             break;
+          case 'openSubtask':
+            await this._openSubtask(message.subtaskId);
+            break;
+          case 'createSubtask':
+            await this._createSubtask(message.name);
+            break;
         }
       },
       null,
@@ -42,7 +48,7 @@ export class TaskDetailPanel {
   }
 
   public static createOrShow(task: ClickUpTask, api: ClickUpApi, onTaskUpdated?: () => void, spaceId?: string) {
-    const column = vscode.ViewColumn.Beside;
+    const column = vscode.ViewColumn.Active;
 
     if (TaskDetailPanel.currentPanel) {
       TaskDetailPanel.currentPanel._task = task;
@@ -124,6 +130,43 @@ export class TaskDetailPanel {
     } catch (error: any) {
       vscode.window.showErrorMessage(`Failed to save: ${error.message}`);
       this._panel.webview.postMessage({ command: 'saveError', error: error.message });
+    }
+  }
+
+  private async _openSubtask(subtaskId: string) {
+    try {
+      const subtask = await this._api.getTask(subtaskId);
+      this._task = subtask;
+      this._loadStatusesAndUpdate();
+    } catch (error: any) {
+      vscode.window.showErrorMessage(`Failed to load subtask: ${error.message}`);
+    }
+  }
+
+  private async _createSubtask(name: string) {
+    try {
+      const listId = this._task.list?.id;
+      if (!listId) {
+        throw new Error('Cannot determine list for subtask');
+      }
+
+      await this._api.createSubtask(listId, this._task.id, name);
+
+      // Refresh task to get updated subtasks
+      const updatedTask = await this._api.getTask(this._task.id);
+      this._task = updatedTask;
+      this._update();
+
+      // Notify tree view to refresh
+      if (this._onTaskUpdated) {
+        this._onTaskUpdated();
+      }
+
+      this._panel.webview.postMessage({ command: 'subtaskCreated' });
+      vscode.window.showInformationMessage(`Subtask created: ${name}`);
+    } catch (error: any) {
+      vscode.window.showErrorMessage(`Failed to create subtask: ${error.message}`);
+      this._panel.webview.postMessage({ command: 'subtaskError' });
     }
   }
 
@@ -262,6 +305,55 @@ export class TaskDetailPanel {
       border-bottom: 1px solid var(--vscode-panel-border);
       padding-bottom: 10px;
     }
+    .subtasks-section {
+      margin-bottom: 20px;
+      padding: 12px;
+      background-color: var(--vscode-textBlockQuote-background);
+      border-radius: 4px;
+    }
+    .subtasks-section h3 {
+      margin: 0 0 10px 0;
+      font-size: 1em;
+      color: var(--vscode-foreground);
+    }
+    .subtask-list {
+      margin-bottom: 12px;
+    }
+    .subtask-item {
+      display: flex;
+      align-items: center;
+      padding: 6px 8px;
+      cursor: pointer;
+      border-radius: 3px;
+    }
+    .subtask-item:hover {
+      background-color: var(--vscode-list-hoverBackground);
+    }
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      margin-right: 8px;
+      flex-shrink: 0;
+    }
+    .subtask-name {
+      flex: 1;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .add-subtask-form {
+      display: flex;
+      gap: 8px;
+    }
+    .add-subtask-form input {
+      flex: 1;
+    }
+    .no-subtasks {
+      color: var(--vscode-descriptionForeground);
+      font-style: italic;
+      margin-bottom: 12px;
+    }
   </style>
 </head>
 <body>
@@ -275,6 +367,27 @@ export class TaskDetailPanel {
     ${task.priority ? `<p><span class="meta-label">Priority:</span> ${escapeHtml(task.priority.priority)}</p>` : ''}
     ${task.time_spent ? `<p><span class="meta-label">Time Spent:</span> ${this._formatDuration(task.time_spent)}</p>` : ''}
     ${jiraTicket ? `<p><span class="meta-label">Jira:</span> <a href="#" id="jiraLink" style="color: var(--vscode-textLink-foreground);">${escapeHtml(jiraTicket)}</a></p>` : ''}
+  </div>
+
+  <div class="subtasks-section">
+    <h3>Subtasks (${task.subtasks?.length || 0})</h3>
+    <div class="subtask-list">
+      ${task.subtasks && task.subtasks.length > 0
+        ? task.subtasks.map(st => `
+          <div class="subtask-item" data-id="${st.id}">
+            <span class="status-dot" style="background-color: ${st.status?.color || '#666'}"></span>
+            <span class="subtask-name">${escapeHtml(st.name)}</span>
+          </div>
+        `).join('')
+        : '<p class="no-subtasks">No subtasks</p>'
+      }
+    </div>
+    ${task.list?.id ? `
+    <div class="add-subtask-form">
+      <input type="text" id="newSubtaskName" placeholder="Add a subtask...">
+      <button type="button" class="secondary" id="addSubtaskBtn">Add</button>
+    </div>
+    ` : ''}
   </div>
 
   <form id="taskForm">
@@ -339,6 +452,33 @@ export class TaskDetailPanel {
       });
     }
 
+    // Subtask click handlers
+    document.querySelectorAll('.subtask-item').forEach(item => {
+      item.addEventListener('click', () => {
+        const subtaskId = item.dataset.id;
+        vscode.postMessage({ command: 'openSubtask', subtaskId });
+      });
+    });
+
+    // Add subtask form
+    const addSubtaskBtn = document.getElementById('addSubtaskBtn');
+    const newSubtaskInput = document.getElementById('newSubtaskName');
+    if (addSubtaskBtn && newSubtaskInput) {
+      addSubtaskBtn.addEventListener('click', () => {
+        const name = newSubtaskInput.value.trim();
+        if (name) {
+          addSubtaskBtn.disabled = true;
+          vscode.postMessage({ command: 'createSubtask', name });
+        }
+      });
+      newSubtaskInput.addEventListener('keypress', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          addSubtaskBtn.click();
+        }
+      });
+    }
+
     window.addEventListener('message', (event) => {
       const message = event.data;
       switch (message.command) {
@@ -349,6 +489,13 @@ export class TaskDetailPanel {
         case 'saveError':
           saveBtn.disabled = false;
           savingIndicator.classList.remove('active');
+          break;
+        case 'subtaskCreated':
+          if (newSubtaskInput) newSubtaskInput.value = '';
+          if (addSubtaskBtn) addSubtaskBtn.disabled = false;
+          break;
+        case 'subtaskError':
+          if (addSubtaskBtn) addSubtaskBtn.disabled = false;
           break;
       }
     });

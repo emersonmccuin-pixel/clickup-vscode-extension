@@ -17,8 +17,10 @@ export class TaskTreeProvider implements vscode.TreeDataProvider<TaskTreeItem>, 
   private tasks: ClickUpTask[] = [];
   private topPriorityTaskIds: Set<string> = new Set();
   private searchFilter: string = '';
+  private statuses: Array<{ status: string; type: string; color: string }> = [];
 
   private onTopPriorityChanged: ((ids: string[]) => void) | undefined;
+  private onStatusChanged: ((taskId: string, newStatus: string) => Promise<void>) | undefined;
 
   constructor() {}
 
@@ -55,6 +57,18 @@ export class TaskTreeProvider implements vscode.TreeDataProvider<TaskTreeItem>, 
     this.onTopPriorityChanged = callback;
   }
 
+  setOnStatusChanged(callback: (taskId: string, newStatus: string) => Promise<void>) {
+    this.onStatusChanged = callback;
+  }
+
+  setStatuses(statuses: Array<{ status: string; type: string; color: string }>) {
+    this.statuses = statuses;
+  }
+
+  getStatuses(): Array<{ status: string; type: string; color: string }> {
+    return this.statuses;
+  }
+
   private notifyTopPriorityChanged() {
     if (this.onTopPriorityChanged) {
       this.onTopPriorityChanged(this.getTopPriorityTaskIds());
@@ -77,7 +91,7 @@ export class TaskTreeProvider implements vscode.TreeDataProvider<TaskTreeItem>, 
     }
   }
 
-  handleDrop(target: TaskTreeItem | undefined, dataTransfer: vscode.DataTransfer, token: vscode.CancellationToken): void | Thenable<void> {
+  async handleDrop(target: TaskTreeItem | undefined, dataTransfer: vscode.DataTransfer, token: vscode.CancellationToken): Promise<void> {
     const transferItem = dataTransfer.get(TOP_PRIORITY_MIME_TYPE);
     if (!transferItem) {
       return;
@@ -93,8 +107,22 @@ export class TaskTreeProvider implements vscode.TreeDataProvider<TaskTreeItem>, 
       }
       this.notifyTopPriorityChanged();
       this.refresh();
-    } else if (target?.itemType === 'section' && target.sectionType === 'status') {
-      // Remove from top priority (dropping back to regular list)
+    } else if (target?.itemType === 'section' && target.sectionType === 'status' && target.statusName) {
+      // Dropping on a status section - change task status
+      const newStatus = target.statusName;
+
+      // Update status via callback (API call)
+      if (this.onStatusChanged) {
+        for (const taskId of taskIds) {
+          try {
+            await this.onStatusChanged(taskId, newStatus);
+          } catch (error) {
+            console.error(`Failed to update task ${taskId} status:`, error);
+          }
+        }
+      }
+
+      // Remove from top priority if it was there
       for (const id of taskIds) {
         this.topPriorityTaskIds.delete(id);
       }
@@ -147,6 +175,33 @@ export class TaskTreeProvider implements vscode.TreeDataProvider<TaskTreeItem>, 
         this.tasks = await this.api.getTasksInTeam(this.mapping.teamId);
       } else {
         return [new TaskTreeItem('Invalid mapping configuration', '', 'error', vscode.TreeItemCollapsibleState.None)];
+      }
+
+      // Build parent-child hierarchy: ClickUp returns subtasks as flat list with parent field
+      // We need to populate each parent's subtasks array
+      const taskMap = new Map<string, ClickUpTask>();
+      for (const task of this.tasks) {
+        taskMap.set(task.id, task);
+        // Initialize subtasks array if not present
+        if (!task.subtasks) {
+          task.subtasks = [];
+        }
+      }
+
+      // Nest subtasks under their parents
+      for (const task of this.tasks) {
+        if (task.parent) {
+          const parent = taskMap.get(task.parent);
+          if (parent) {
+            if (!parent.subtasks) {
+              parent.subtasks = [];
+            }
+            // Avoid duplicates
+            if (!parent.subtasks.some(st => st.id === task.id)) {
+              parent.subtasks.push(task);
+            }
+          }
+        }
       }
 
       // Filter out subtasks from root level (they'll appear nested under parents)
@@ -227,23 +282,64 @@ export class TaskTreeProvider implements vscode.TreeDataProvider<TaskTreeItem>, 
         tasksByStatus.get(status)!.push(task);
       }
 
-      // Create status sections
-      for (const [status, statusTasks] of tasksByStatus) {
-        const statusChildren: TaskTreeItem[] = statusTasks.map(task =>
-          this.createTaskTreeItem(task, false)
-        );
+      // Create status sections for ALL statuses (not just ones with tasks)
+      // Filter out 'closed' type statuses since we're showing open tasks
+      const openStatuses = this.statuses.filter(s => s.type !== 'closed');
 
-        const statusSection = new TaskTreeItem(
-          `${status} (${statusTasks.length})`,
-          '',
-          'section',
-          vscode.TreeItemCollapsibleState.Expanded,
-          undefined,
-          false,
-          'status',
-          statusChildren
-        );
-        items.push(statusSection);
+      if (openStatuses.length > 0) {
+        // Use the ordered statuses from ClickUp
+        for (const statusInfo of openStatuses) {
+          const statusTasks = tasksByStatus.get(statusInfo.status) || [];
+          const statusChildren: TaskTreeItem[] = statusTasks.map(task =>
+            this.createTaskTreeItem(task, false)
+          );
+
+          // Add placeholder for empty sections
+          if (statusChildren.length === 0) {
+            statusChildren.push(new TaskTreeItem(
+              'No tasks',
+              '',
+              'placeholder',
+              vscode.TreeItemCollapsibleState.None
+            ));
+          }
+
+          const statusSection = new TaskTreeItem(
+            `${statusInfo.status} (${statusTasks.length})`,
+            '',
+            'section',
+            statusTasks.length > 0 ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.Collapsed,
+            undefined,
+            false,
+            'status',
+            statusChildren,
+            false,
+            statusInfo.status,
+            statusInfo.color
+          );
+          items.push(statusSection);
+        }
+      } else {
+        // Fallback: no statuses loaded, use statuses from tasks (old behavior)
+        for (const [status, statusTasks] of tasksByStatus) {
+          const statusChildren: TaskTreeItem[] = statusTasks.map(task =>
+            this.createTaskTreeItem(task, false)
+          );
+
+          const statusSection = new TaskTreeItem(
+            `${status} (${statusTasks.length})`,
+            '',
+            'section',
+            vscode.TreeItemCollapsibleState.Expanded,
+            undefined,
+            false,
+            'status',
+            statusChildren,
+            false,
+            status
+          );
+          items.push(statusSection);
+        }
       }
 
       return items;
@@ -283,6 +379,8 @@ export class TaskTreeProvider implements vscode.TreeDataProvider<TaskTreeItem>, 
 export class TaskTreeItem extends vscode.TreeItem {
   children?: TaskTreeItem[];
   sectionType?: 'top-priority' | 'status';
+  statusName?: string; // The actual status name for status sections (used for drag-drop)
+  statusColor?: string; // The color of the status
 
   constructor(
     public readonly label: string,
@@ -293,11 +391,15 @@ export class TaskTreeItem extends vscode.TreeItem {
     public readonly isTopPriority: boolean = false,
     sectionType?: 'top-priority' | 'status',
     children?: TaskTreeItem[],
-    public readonly isSubtask: boolean = false
+    public readonly isSubtask: boolean = false,
+    statusName?: string,
+    statusColor?: string
   ) {
     super(label, collapsibleState);
     this.sectionType = sectionType;
     this.children = children;
+    this.statusName = statusName;
+    this.statusColor = statusColor;
 
     if (itemType === 'task' && task) {
       this.tooltip = this.buildTooltip(task);
@@ -341,7 +443,34 @@ export class TaskTreeItem extends vscode.TreeItem {
         this.iconPath = new vscode.ThemeIcon('star-full', new vscode.ThemeColor('charts.yellow'));
         this.contextValue = 'topPrioritySection';
       } else {
-        this.iconPath = new vscode.ThemeIcon('folder');
+        // Use a colored circle icon based on status color
+        const colorMap: { [key: string]: string } = {
+          '#87909e': 'charts.gray',
+          '#3397dd': 'charts.blue',
+          '#f9d900': 'charts.yellow',
+          '#6fddff': 'charts.blue',
+          '#5f55ee': 'charts.purple',
+          '#ff7800': 'charts.orange',
+          '#6bc950': 'charts.green',
+          '#e50000': 'charts.red',
+        };
+        // Try to find a matching theme color, default to foreground
+        let themeColor: vscode.ThemeColor | undefined;
+        if (statusColor) {
+          const lowerColor = statusColor.toLowerCase();
+          if (colorMap[lowerColor]) {
+            themeColor = new vscode.ThemeColor(colorMap[lowerColor]);
+          } else if (lowerColor.includes('green') || lowerColor === '#6bc950') {
+            themeColor = new vscode.ThemeColor('charts.green');
+          } else if (lowerColor.includes('red') || lowerColor === '#e50000') {
+            themeColor = new vscode.ThemeColor('charts.red');
+          } else if (lowerColor.includes('blue')) {
+            themeColor = new vscode.ThemeColor('charts.blue');
+          } else if (lowerColor.includes('yellow') || lowerColor.includes('gold')) {
+            themeColor = new vscode.ThemeColor('charts.yellow');
+          }
+        }
+        this.iconPath = new vscode.ThemeIcon('circle-filled', themeColor);
         this.contextValue = 'statusSection';
       }
     } else if (itemType === 'placeholder') {

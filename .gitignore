@@ -15,3 +15,6 @@ out/
 # OS files
 .DS_Store
 Thumbs.db
+
+# User-specific workspace config
+.vscode/clickup.json

@@ -65,6 +65,13 @@ export interface ClickUpList {
   };
   archived?: boolean;
   content?: string; // List description
+  // List can override space statuses
+  override_statuses?: boolean;
+  statuses?: Array<{
+    status: string;
+    type: string;
+    color: string;
+  }>;
 }
 
 export interface ClickUpSpace {

@@ -46,9 +46,18 @@ export function activate(context: vscode.ExtensionContext) {
     saveTopPriorityTaskIds(ids);
   });
 
+  // Set up callback to handle task status changes (from drag-drop)
+  taskTreeProvider.setOnStatusChanged(async (taskId: string, newStatus: string) => {
+    if (!api) {
+      throw new Error('API not initialized');
+    }
+    await api.updateTaskStatus(taskId, newStatus);
+  });
+
   // When a project is selected, update tasks view
-  projectTreeProvider.setOnProjectSelected((mapping) => {
+  projectTreeProvider.setOnProjectSelected(async (mapping) => {
     taskTreeProvider.setMapping(mapping);
+    await fetchAndSetStatuses(mapping);
     taskTreeProvider.refresh();
   });
 
@@ -137,6 +146,7 @@ export function activate(context: vscode.ExtensionContext) {
         projectTreeProvider.setCurrentMapping(mapping);
         projectTreeProvider.refresh();
         taskTreeProvider.setMapping(mapping);
+        await fetchAndSetStatuses(mapping);
         taskTreeProvider.refresh();
 
         const locationDesc = mapping.listName || mapping.spaceName || mapping.teamName;
@@ -197,6 +207,7 @@ export function activate(context: vscode.ExtensionContext) {
         projectTreeProvider.setCurrentMapping(mapping);
         projectTreeProvider.refresh();
         taskTreeProvider.setMapping(mapping);
+        await fetchAndSetStatuses(mapping);
         taskTreeProvider.refresh();
 
         const locationDesc = mapping.listName || mapping.spaceName || mapping.teamName;
@@ -271,12 +282,55 @@ export function activate(context: vscode.ExtensionContext) {
       if (items.length === 0) return;
 
       try {
+        // Find the correct "closed" status - lists can override space statuses
+        let closedStatus: string | undefined;
+        let statuses: Array<{ status: string; type: string }> | undefined;
+
+        // First, try to get statuses from the task's list (lists can have custom statuses)
+        if (items[0]?.task?.list?.id) {
+          try {
+            const list = await api.getList(items[0].task.list.id);
+            console.log('[ClickUp] completeTask: list override_statuses =', list.override_statuses);
+            if (list.override_statuses && list.statuses) {
+              statuses = list.statuses;
+              console.log('[ClickUp] completeTask: using list statuses =', JSON.stringify(statuses));
+            } else {
+              // Fall back to space statuses
+              const spaceId = list.space?.id;
+              if (spaceId) {
+                const space = await api.getSpace(spaceId);
+                statuses = space.statuses;
+                console.log('[ClickUp] completeTask: using space statuses =', JSON.stringify(statuses));
+              }
+            }
+          } catch (e: any) {
+            console.log('[ClickUp] completeTask: failed to get list/space', e.message);
+          }
+        }
+
+        // Find the "closed" type status
+        if (statuses) {
+          const closed = statuses.find(s => s.type === 'closed');
+          if (closed) {
+            closedStatus = closed.status;
+            console.log('[ClickUp] completeTask: found closed status =', closedStatus);
+          }
+        }
+
+        // If still no closed status found, show error
+        if (!closedStatus) {
+          vscode.window.showErrorMessage('Could not determine completion status. Please complete the task in ClickUp directly.');
+          return;
+        }
+
+        console.log('[ClickUp] completeTask: updating task with status =', closedStatus);
         for (const taskItem of items) {
-          await api.updateTaskStatus(taskItem.taskId, 'complete');
+          await api.updateTaskStatus(taskItem.taskId, closedStatus);
         }
         vscode.window.showInformationMessage(`Marked ${items.length} task(s) as complete`);
         taskTreeProvider.refresh();
       } catch (error: any) {
+        console.log('[ClickUp] completeTask error:', error.response?.data || error.message);
         vscode.window.showErrorMessage(`Failed to complete: ${error.message}`);
       }
     }),
@@ -672,12 +726,13 @@ function getClickUpConfigPath(): string | undefined {
   return path.join(workspaceFolders[0].uri.fsPath, '.vscode', 'clickup.json');
 }
 
-function loadWorkspaceConfig() {
+async function loadWorkspaceConfig() {
   const configPath = getClickUpConfigPath();
   if (!configPath) {
     projectTreeProvider.setCurrentMapping(undefined);
     taskTreeProvider.setMapping(undefined);
     taskTreeProvider.setTopPriorityTaskIds([]);
+    taskTreeProvider.setStatuses([]);
     return;
   }
 
@@ -692,16 +747,21 @@ function loadWorkspaceConfig() {
 
       // Set top priority task IDs
       taskTreeProvider.setTopPriorityTaskIds(config.topPriorityTaskIds || []);
+
+      // Fetch statuses for the mapping
+      await fetchAndSetStatuses(config);
     } else {
       projectTreeProvider.setCurrentMapping(undefined);
       taskTreeProvider.setMapping(undefined);
       taskTreeProvider.setTopPriorityTaskIds([]);
+      taskTreeProvider.setStatuses([]);
     }
   } catch (error) {
     console.error('Error loading clickup.json:', error);
     projectTreeProvider.setCurrentMapping(undefined);
     taskTreeProvider.setMapping(undefined);
     taskTreeProvider.setTopPriorityTaskIds([]);
+    taskTreeProvider.setStatuses([]);
   }
 }
 
@@ -760,6 +820,39 @@ async function clearWorkspaceConfig(): Promise<void> {
 
   if (fs.existsSync(configPath)) {
     fs.unlinkSync(configPath);
+  }
+}
+
+// Fetch statuses for the current mapping (from List or Space)
+async function fetchAndSetStatuses(mapping: WorkspaceMapping | undefined): Promise<void> {
+  if (!api || !mapping) {
+    taskTreeProvider.setStatuses([]);
+    return;
+  }
+
+  try {
+    let statuses: Array<{ status: string; type: string; color: string }> = [];
+
+    // If we have a list, check if it overrides statuses
+    if (mapping.listId) {
+      const list = await api.getList(mapping.listId);
+      if (list.override_statuses && list.statuses) {
+        statuses = list.statuses;
+      } else if (list.space?.id) {
+        // Fall back to space statuses
+        const space = await api.getSpace(list.space.id);
+        statuses = space.statuses || [];
+      }
+    } else if (mapping.spaceId) {
+      // Get statuses from space
+      const space = await api.getSpace(mapping.spaceId);
+      statuses = space.statuses || [];
+    }
+
+    taskTreeProvider.setStatuses(statuses);
+  } catch (error) {
+    console.error('Error fetching statuses:', error);
+    taskTreeProvider.setStatuses([]);
   }
 }
 

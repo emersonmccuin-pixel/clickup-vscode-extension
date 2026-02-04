@@ -33,7 +33,7 @@ export class ProjectDetailPanel {
   }
 
   public static createOrShow(list: ClickUpList, api: ClickUpApi, onProjectUpdated?: () => void) {
-    const column = vscode.ViewColumn.Beside;
+    const column = vscode.ViewColumn.Active;
 
     if (ProjectDetailPanel.currentPanel) {
       ProjectDetailPanel.currentPanel._list = list;

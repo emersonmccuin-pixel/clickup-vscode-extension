@@ -83,6 +83,14 @@ export class ClickUpApi {
     return response.data;
   }
 
+  async createSubtask(listId: string, parentTaskId: string, name: string): Promise<ClickUpTask> {
+    const response = await this.client.post(`/list/${listId}/task`, {
+      name,
+      parent: parentTaskId
+    });
+    return response.data;
+  }
+
   async deleteTask(taskId: string): Promise<void> {
     await this.client.delete(`/task/${taskId}`);
   }
@@ -100,7 +108,9 @@ export class ClickUpApi {
   }
 
   async getTask(taskId: string): Promise<ClickUpTask> {
-    const response = await this.client.get(`/task/${taskId}`);
+    const response = await this.client.get(`/task/${taskId}`, {
+      params: { include_subtasks: true }
+    });
     return response.data;
   }
 

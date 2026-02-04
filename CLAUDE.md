@@ -33,8 +33,16 @@ VS Code extension that connects workspaces to ClickUp projects via the ClickUp A
 
 1. User links workspace → extension prompts Team → Space → List selection
 2. Mapping saved to `.vscode/clickup.json` (includes `topPriorityTaskIds`)
-3. On folder open, extension loads config and fetches tasks at appropriate level
+3. On folder open, extension loads config, fetches statuses (from Space/List), then fetches tasks
 4. Tasks displayed in sidebar tree view, grouped by status with collapsible sections
+5. All statuses from the workflow are shown (including empty ones) as drag-drop targets
+
+### Status Management
+
+- Statuses are fetched from the Space or List (if it overrides statuses via `override_statuses: true`)
+- All open statuses are displayed as sections, even if empty
+- Drag-and-drop a task to a status section to change its status (calls `PUT /task/{id}` with new status)
+- Closed statuses are hidden since the view shows open tasks only
 
 ### Configuration
 
