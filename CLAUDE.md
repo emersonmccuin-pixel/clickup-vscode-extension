@@ -58,6 +58,17 @@ VS Code extension that connects workspaces to ClickUp projects via the ClickUp A
 - `clickup.deleteTask` / `clickup.completeTask` - Task actions (multi-select supported)
 - `clickup.addToTopPriority` / `clickup.removeFromTopPriority` - Context menu actions
 - `clickup.showTaskDetail` - Opens webview panel (triggered by clicking task)
+- `clickup.startTimer` / `clickup.stopTimer` - Time tracking (status bar shows running timer)
+- `clickup.logTime` - Manual time entry with duration parsing
+
+### Time Tracking
+
+Uses ClickUp Time Tracking 2.0 API:
+- **Start timer**: `POST /team/{team_id}/time_entries/start` with `{ tid: taskId }`
+- **Stop timer**: `POST /team/{team_id}/time_entries/stop`
+- **Log time**: `POST /task/{task_id}/time` with `{ time, start, end }`
+
+**Important**: Timer uses the task's actual `team_id` (fetched via `getTask`), not the workspace mapping's team ID. This is required for multi-workspace support where tasks may belong to different ClickUp workspaces than the linked project.
 
 ### Tree View Context Values
 
