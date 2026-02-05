@@ -2,7 +2,7 @@
   "name": "clickup-workspace",
   "displayName": "ClickUp Workspace",
   "description": "Connect VS Code workspaces to ClickUp projects - see tasks when you open a folder",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "publisher": "emerson-mccuin",
   "engines": {
     "vscode": "^1.85.0"
