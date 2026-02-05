@@ -55,6 +55,11 @@ export interface ClickUpList {
     color: string;
     hide_label: boolean;
   };
+  priority?: {
+    id: string;
+    priority: string;
+    color: string;
+  };
   space: {
     id: string;
     name: string;

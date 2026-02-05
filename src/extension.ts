@@ -4,6 +4,7 @@ import * as fs from 'fs';
 import { ClickUpApi } from './clickupApi';
 import { TaskTreeProvider, TaskTreeItem } from './taskTreeProvider';
 import { ProjectTreeProvider, ProjectTreeItem } from './projectTreeProvider';
+import { FocusTreeProvider, FocusTreeItem } from './focusTreeProvider';
 import { TaskDetailPanel } from './taskDetailPanel';
 import { ProjectDetailPanel } from './projectDetailPanel';
 import { BoardViewPanel } from './boardViewPanel';
@@ -21,6 +22,7 @@ interface ClickUpConfig extends WorkspaceMapping {
 let api: ClickUpApi | undefined;
 let taskTreeProvider: TaskTreeProvider;
 let projectTreeProvider: ProjectTreeProvider;
+let focusTreeProvider: FocusTreeProvider;
 let extensionContext: vscode.ExtensionContext;
 
 // Folder mappings: ClickUp project ID -> local folder path
@@ -49,6 +51,24 @@ function getFolderForProject(clickupId: string): string | undefined {
   return mappings[clickupId];
 }
 
+/**
+ * Gets the path to link for "Open Folder" feature.
+ * If opened via a .code-workspace file, returns that path.
+ * Otherwise returns the first workspace folder path.
+ */
+function getWorkspacePathToLink(): string | undefined {
+  // Check if we're in a workspace file (multi-root workspace)
+  if (vscode.workspace.workspaceFile && vscode.workspace.workspaceFile.scheme === 'file') {
+    return vscode.workspace.workspaceFile.fsPath;
+  }
+  // Fall back to first folder
+  const workspaceFolders = vscode.workspace.workspaceFolders;
+  if (workspaceFolders && workspaceFolders.length > 0) {
+    return workspaceFolders[0].uri.fsPath;
+  }
+  return undefined;
+}
+
 function getClickupIdFromProjectItem(item: ProjectTreeItem): string | undefined {
   // For linked-header, use the nodeId directly
   if (item.nodeType === 'linked-header') {
@@ -69,26 +89,76 @@ function getClickupIdFromProjectItem(item: ProjectTreeItem): string | undefined 
 }
 
 export function activate(context: vscode.ExtensionContext) {
-  console.log('ClickUp Workspace extension activated');
+  console.log('=== ClickUp Workspace extension activating ===');
 
   // Store context for global state access
   extensionContext = context;
+  console.log('[ClickUp] Context stored');
 
   // Initialize project tree view
+  console.log('[ClickUp] Creating ProjectTreeProvider...');
   projectTreeProvider = new ProjectTreeProvider();
+  console.log('[ClickUp] Registering clickupProjects tree view...');
   const projectTreeView = vscode.window.createTreeView('clickupProjects', {
-    treeDataProvider: projectTreeProvider
+    treeDataProvider: projectTreeProvider,
+    dragAndDropController: projectTreeProvider
   });
   context.subscriptions.push(projectTreeView);
+  console.log('[ClickUp] clickupProjects tree view registered');
+
+  // Set up callback for list priority changes (from drag-drop)
+  projectTreeProvider.setOnPriorityChanged(async (listId: string, priority: 'urgent' | 'high' | 'normal' | 'low' | null) => {
+    if (!api) {
+      throw new Error('API not initialized');
+    }
+    await api.updateListPriority(listId, priority);
+  });
+
+  // Initialize focus tree view (Today's Focus)
+  console.log('[ClickUp] Creating FocusTreeProvider...');
+  focusTreeProvider = new FocusTreeProvider();
+  const focusTreeView = vscode.window.createTreeView('clickupFocus', {
+    treeDataProvider: focusTreeProvider
+  });
+  context.subscriptions.push(focusTreeView);
+  console.log('[ClickUp] clickupFocus tree view registered');
+
+  // Load saved focus items
+  const savedFocusItems = extensionContext.globalState.get<any[]>('clickup.focusItems', []);
+  focusTreeProvider.setFocusItems(savedFocusItems);
+
+  // Set up callback to save focus items when changed
+  focusTreeProvider.setOnFocusChanged((items) => {
+    extensionContext.globalState.update('clickup.focusItems', items);
+  });
+
+  // Set up callback when a focus list is selected
+  focusTreeProvider.setOnListSelected((item) => {
+    // Build mapping and trigger task view
+    const mapping: WorkspaceMapping = {
+      teamId: item.teamId,
+      teamName: item.teamName,
+      spaceId: item.spaceId,
+      spaceName: item.spaceName,
+      listId: item.listId,
+      listName: item.listName
+    };
+    taskTreeProvider.setMapping(mapping);
+    fetchAndSetStatuses(mapping);
+    taskTreeProvider.refresh();
+  });
 
   // Initialize task tree view with drag and drop
+  console.log('[ClickUp] Creating TaskTreeProvider...');
   taskTreeProvider = new TaskTreeProvider();
+  console.log('[ClickUp] Registering clickupTasks tree view...');
   const taskTreeView = vscode.window.createTreeView('clickupTasks', {
     treeDataProvider: taskTreeProvider,
     dragAndDropController: taskTreeProvider,
     canSelectMany: true
   });
   context.subscriptions.push(taskTreeView);
+  console.log('[ClickUp] clickupTasks tree view registered');
 
   // Set up callback to save top priority changes
   taskTreeProvider.setOnTopPriorityChanged((ids) => {
@@ -198,14 +268,16 @@ export function activate(context: vscode.ExtensionContext) {
         await fetchAndSetStatuses(mapping);
         taskTreeProvider.refresh();
 
-        // Save reverse mapping (ClickUp ID -> folder path) for "Open Folder" feature
+        // Save reverse mapping (ClickUp ID -> folder/workspace path) for "Open Folder" feature
         const clickupId = mapping.listId || mapping.spaceId;
-        if (clickupId && workspaceFolders[0]) {
-          await saveFolderMapping(clickupId, workspaceFolders[0].uri.fsPath);
+        const workspacePath = getWorkspacePathToLink();
+        if (clickupId && workspacePath) {
+          await saveFolderMapping(clickupId, workspacePath);
         }
 
         const locationDesc = mapping.listName || mapping.spaceName || mapping.teamName;
-        vscode.window.showInformationMessage(`Linked folder to: ${locationDesc}`);
+        const isWorkspaceFile = workspacePath?.endsWith('.code-workspace');
+        vscode.window.showInformationMessage(`Linked ${isWorkspaceFile ? 'workspace' : 'folder'} to: ${locationDesc}`);
       } catch (error: any) {
         vscode.window.showErrorMessage(`Failed to link: ${error.message}`);
       }
@@ -265,15 +337,16 @@ export function activate(context: vscode.ExtensionContext) {
         await fetchAndSetStatuses(mapping);
         taskTreeProvider.refresh();
 
-        // Save reverse mapping (ClickUp ID -> folder path) for "Open Folder" feature
-        const workspaceFolders = vscode.workspace.workspaceFolders;
+        // Save reverse mapping (ClickUp ID -> folder/workspace path) for "Open Folder" feature
         const clickupId = mapping.listId || mapping.spaceId;
-        if (clickupId && workspaceFolders && workspaceFolders[0]) {
-          await saveFolderMapping(clickupId, workspaceFolders[0].uri.fsPath);
+        const workspacePath = getWorkspacePathToLink();
+        if (clickupId && workspacePath) {
+          await saveFolderMapping(clickupId, workspacePath);
         }
 
         const locationDesc = mapping.listName || mapping.spaceName || mapping.teamName;
-        vscode.window.showInformationMessage(`Workspace linked to: ${locationDesc}`);
+        const isWorkspaceFile = workspacePath?.endsWith('.code-workspace');
+        vscode.window.showInformationMessage(`${isWorkspaceFile ? 'Workspace file' : 'Workspace'} linked to: ${locationDesc}`);
 
       } catch (error: any) {
         vscode.window.showErrorMessage(`Error linking workspace: ${error.message}`);
@@ -573,6 +646,67 @@ export function activate(context: vscode.ExtensionContext) {
       }
     }),
 
+    // Archive project (list)
+    vscode.commands.registerCommand('clickup.archiveProject', async (item: ProjectTreeItem) => {
+      if (!api) {
+        vscode.window.showErrorMessage('API not initialized');
+        return;
+      }
+
+      if (item.nodeType !== 'list') {
+        vscode.window.showErrorMessage('Can only archive lists');
+        return;
+      }
+
+      const confirm = await vscode.window.showWarningMessage(
+        `Archive "${item.label}"? It will be moved to the Archived section.`,
+        { modal: true },
+        'Archive'
+      );
+
+      if (confirm === 'Archive') {
+        try {
+          await api.archiveList(item.nodeId);
+
+          // If this was the linked project, unlink it
+          const currentMapping = projectTreeProvider.getCurrentMapping();
+          if (currentMapping?.listId === item.nodeId) {
+            await clearWorkspaceConfig();
+            projectTreeProvider.setCurrentMapping(undefined);
+            taskTreeProvider.setMapping(undefined);
+            taskTreeProvider.setTopPriorityTaskIds([]);
+          }
+
+          vscode.window.showInformationMessage(`Archived: ${item.label}`);
+          projectTreeProvider.refresh();
+          taskTreeProvider.refresh();
+        } catch (error: any) {
+          vscode.window.showErrorMessage(`Failed to archive: ${error.message}`);
+        }
+      }
+    }),
+
+    // Unarchive project (list)
+    vscode.commands.registerCommand('clickup.unarchiveProject', async (item: ProjectTreeItem) => {
+      if (!api) {
+        vscode.window.showErrorMessage('API not initialized');
+        return;
+      }
+
+      if (item.nodeType !== 'list') {
+        vscode.window.showErrorMessage('Can only unarchive lists');
+        return;
+      }
+
+      try {
+        await api.unarchiveList(item.nodeId);
+        vscode.window.showInformationMessage(`Restored: ${item.label}`);
+        projectTreeProvider.refresh();
+      } catch (error: any) {
+        vscode.window.showErrorMessage(`Failed to restore: ${error.message}`);
+      }
+    }),
+
     // Collapse all projects
     vscode.commands.registerCommand('clickup.collapseAllProjects', () => {
       vscode.commands.executeCommand('workbench.actions.treeView.clickupProjects.collapseAll');
@@ -755,7 +889,7 @@ export function activate(context: vscode.ExtensionContext) {
       vscode.env.openExternal(vscode.Uri.parse(jiraUrl));
     }),
 
-    // Open linked folder (same window)
+    // Open linked folder/workspace (same window)
     vscode.commands.registerCommand('clickup.openFolder', async (item: ProjectTreeItem) => {
       const clickupId = getClickupIdFromProjectItem(item);
       if (!clickupId) {
@@ -763,25 +897,26 @@ export function activate(context: vscode.ExtensionContext) {
         return;
       }
 
-      const folderPath = getFolderForProject(clickupId);
-      if (!folderPath) {
+      const linkedPath = getFolderForProject(clickupId);
+      if (!linkedPath) {
         vscode.window.showInformationMessage(
           `No folder linked to "${item.label}". Link a folder first by opening it and using "Set as Default for This Folder".`
         );
         return;
       }
 
-      // Check if folder exists
-      if (!fs.existsSync(folderPath)) {
-        vscode.window.showErrorMessage(`Linked folder no longer exists: ${folderPath}`);
+      // Check if path exists
+      if (!fs.existsSync(linkedPath)) {
+        const pathType = linkedPath.endsWith('.code-workspace') ? 'workspace file' : 'folder';
+        vscode.window.showErrorMessage(`Linked ${pathType} no longer exists: ${linkedPath}`);
         return;
       }
 
-      const folderUri = vscode.Uri.file(folderPath);
-      vscode.commands.executeCommand('vscode.openFolder', folderUri, { forceNewWindow: false });
+      const pathUri = vscode.Uri.file(linkedPath);
+      vscode.commands.executeCommand('vscode.openFolder', pathUri, { forceNewWindow: false });
     }),
 
-    // Open linked folder (new window)
+    // Open linked folder/workspace (new window)
     vscode.commands.registerCommand('clickup.openFolderNewWindow', async (item: ProjectTreeItem) => {
       const clickupId = getClickupIdFromProjectItem(item);
       if (!clickupId) {
@@ -789,22 +924,92 @@ export function activate(context: vscode.ExtensionContext) {
         return;
       }
 
-      const folderPath = getFolderForProject(clickupId);
-      if (!folderPath) {
+      const linkedPath = getFolderForProject(clickupId);
+      if (!linkedPath) {
         vscode.window.showInformationMessage(
           `No folder linked to "${item.label}". Link a folder first by opening it and using "Set as Default for This Folder".`
         );
         return;
       }
 
-      // Check if folder exists
-      if (!fs.existsSync(folderPath)) {
-        vscode.window.showErrorMessage(`Linked folder no longer exists: ${folderPath}`);
+      // Check if path exists
+      if (!fs.existsSync(linkedPath)) {
+        const pathType = linkedPath.endsWith('.code-workspace') ? 'workspace file' : 'folder';
+        vscode.window.showErrorMessage(`Linked ${pathType} no longer exists: ${linkedPath}`);
         return;
       }
 
-      const folderUri = vscode.Uri.file(folderPath);
-      vscode.commands.executeCommand('vscode.openFolder', folderUri, { forceNewWindow: true });
+      const pathUri = vscode.Uri.file(linkedPath);
+      vscode.commands.executeCommand('vscode.openFolder', pathUri, { forceNewWindow: true });
+    }),
+
+    // Add to Today's Focus
+    vscode.commands.registerCommand('clickup.addToFocus', (item: ProjectTreeItem) => {
+      if (item.nodeType !== 'list' || !item.node || item.node.type !== 'list') {
+        vscode.window.showErrorMessage('Can only add lists to focus');
+        return;
+      }
+
+      const listNode = item.node as { type: 'list'; id: string; name: string; spaceId: string; spaceName: string; teamId: string; teamName: string; taskCount: number };
+      focusTreeProvider.addToFocus({
+        listId: listNode.id,
+        listName: listNode.name,
+        spaceId: listNode.spaceId,
+        spaceName: listNode.spaceName,
+        teamId: listNode.teamId,
+        teamName: listNode.teamName,
+        taskCount: listNode.taskCount
+      });
+      vscode.window.showInformationMessage(`Added "${listNode.name}" to Today's Focus`);
+    }),
+
+    // Remove from Today's Focus
+    vscode.commands.registerCommand('clickup.removeFromFocus', (item: FocusTreeItem) => {
+      if (item.focusItem) {
+        focusTreeProvider.removeFromFocus(item.focusItem.listId);
+      }
+    }),
+
+    // Clear all focus items
+    vscode.commands.registerCommand('clickup.clearFocus', async () => {
+      const items = focusTreeProvider.getFocusItems();
+      if (items.length === 0) {
+        vscode.window.showInformationMessage('No items in focus');
+        return;
+      }
+
+      const confirm = await vscode.window.showWarningMessage(
+        `Clear all ${items.length} items from Today's Focus?`,
+        'Clear All', 'Cancel'
+      );
+
+      if (confirm === 'Clear All') {
+        focusTreeProvider.clearFocus();
+        vscode.window.showInformationMessage('Cleared Today\'s Focus');
+      }
+    }),
+
+    // Refresh focus view
+    vscode.commands.registerCommand('clickup.refreshFocus', () => {
+      focusTreeProvider.refresh();
+    }),
+
+    // Select a focus list to view its tasks
+    vscode.commands.registerCommand('clickup.selectFocusList', async (item: FocusTreeItem) => {
+      if (!item.focusItem) return;
+
+      const mapping: WorkspaceMapping = {
+        teamId: item.focusItem.teamId,
+        teamName: item.focusItem.teamName,
+        spaceId: item.focusItem.spaceId,
+        spaceName: item.focusItem.spaceName,
+        listId: item.focusItem.listId,
+        listName: item.focusItem.listName
+      };
+
+      taskTreeProvider.setMapping(mapping);
+      await fetchAndSetStatuses(mapping);
+      taskTreeProvider.refresh();
     }),
 
     // Watch for configuration changes
@@ -827,13 +1032,17 @@ export function activate(context: vscode.ExtensionContext) {
 
 function initializeApi() {
   const token = vscode.workspace.getConfiguration('clickup').get<string>('apiToken');
+  console.log('[ClickUp] initializeApi called, token exists:', !!token, 'starts with pk_:', token?.startsWith('pk_'));
 
   if (token && token.startsWith('pk_')) {
     api = new ClickUpApi(token);
     projectTreeProvider.setApi(api);
     taskTreeProvider.setApi(api);
+    focusTreeProvider.setApi(api);
+    console.log('[ClickUp] API initialized successfully');
   } else {
     api = undefined;
+    console.log('[ClickUp] API NOT initialized - token missing or invalid format');
   }
 }
 

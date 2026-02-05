@@ -132,11 +132,15 @@ export class TaskTreeProvider implements vscode.TreeDataProvider<TaskTreeItem>, 
   }
 
   async getChildren(element?: TaskTreeItem): Promise<TaskTreeItem[]> {
+    console.log('[ClickUp Tasks] getChildren called, element:', element?.label, 'api:', !!this.api, 'mapping:', !!this.mapping);
+
     if (!this.api) {
+      console.log('[ClickUp Tasks] No API - showing token message');
       return [new TaskTreeItem('Set API token to get started', '', 'info', vscode.TreeItemCollapsibleState.None)];
     }
 
     if (!this.mapping) {
+      console.log('[ClickUp Tasks] No mapping - showing link message');
       return [new TaskTreeItem('Link workspace to ClickUp project', '', 'info', vscode.TreeItemCollapsibleState.None)];
     }
 
@@ -167,6 +171,7 @@ export class TaskTreeProvider implements vscode.TreeDataProvider<TaskTreeItem>, 
     // Root level - fetch tasks and build tree
     try {
       // Fetch tasks based on mapping level
+      console.log('[ClickUp Tasks] Fetching tasks, mapping:', JSON.stringify(this.mapping));
       if (this.mapping.listId) {
         this.tasks = await this.api.getTasksInList(this.mapping.listId);
       } else if (this.mapping.spaceId) {
@@ -174,8 +179,10 @@ export class TaskTreeProvider implements vscode.TreeDataProvider<TaskTreeItem>, 
       } else if (this.mapping.teamId) {
         this.tasks = await this.api.getTasksInTeam(this.mapping.teamId);
       } else {
+        console.log('[ClickUp Tasks] Invalid mapping');
         return [new TaskTreeItem('Invalid mapping configuration', '', 'error', vscode.TreeItemCollapsibleState.None)];
       }
+      console.log('[ClickUp Tasks] Got tasks:', this.tasks.length);
 
       // Build parent-child hierarchy: ClickUp returns subtasks as flat list with parent field
       // We need to populate each parent's subtasks array

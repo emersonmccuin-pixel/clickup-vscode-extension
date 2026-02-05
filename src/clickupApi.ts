@@ -126,9 +126,41 @@ export class ClickUpApi {
     return response.data;
   }
 
-  async updateList(listId: string, updates: { name?: string; status?: string }): Promise<ClickUpList> {
+  async updateList(listId: string, updates: { name?: string; status?: string; priority?: number | null }): Promise<ClickUpList> {
     const response = await this.client.put(`/list/${listId}`, updates);
     return response.data;
+  }
+
+  async updateListPriority(listId: string, priority: 'urgent' | 'high' | 'normal' | 'low' | null): Promise<ClickUpList> {
+    // ClickUp API uses numeric priority: 1=urgent, 2=high, 3=normal, 4=low, null=none
+    const priorityMap: { [key: string]: number | null } = {
+      'urgent': 1,
+      'high': 2,
+      'normal': 3,
+      'low': 4
+    };
+    const priorityValue = priority ? priorityMap[priority] : null;
+    const response = await this.client.put(`/list/${listId}`, { priority: priorityValue });
+    return response.data;
+  }
+
+  async archiveList(listId: string): Promise<ClickUpList> {
+    // Archive list by setting archived: true
+    const response = await this.client.put(`/list/${listId}`, { archived: true });
+    return response.data;
+  }
+
+  async unarchiveList(listId: string): Promise<ClickUpList> {
+    // Unarchive list by setting archived: false
+    const response = await this.client.put(`/list/${listId}`, { archived: false });
+    return response.data;
+  }
+
+  async getArchivedLists(spaceId: string): Promise<ClickUpList[]> {
+    const response = await this.client.get(`/space/${spaceId}/list`, {
+      params: { archived: true }
+    });
+    return response.data.lists;
   }
 
   // Get space details (for status list)

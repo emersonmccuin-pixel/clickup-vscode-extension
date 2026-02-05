@@ -2,7 +2,7 @@
   "name": "clickup-workspace",
   "displayName": "ClickUp Workspace",
   "description": "Connect VS Code workspaces to ClickUp projects - see tasks when you open a folder",
-  "version": "0.1.1",
+  "version": "0.1.3",
   "publisher": "emerson-mccuin",
   "engines": {
     "vscode": "^1.85.0"
@@ -26,6 +26,10 @@
     },
     "views": {
       "clickup": [
+        {
+          "id": "clickupFocus",
+          "name": "Today's Focus"
+        },
         {
           "id": "clickupProjects",
           "name": "Projects"
@@ -156,10 +160,54 @@
         "command": "clickup.openFolderNewWindow",
         "title": "Open Linked Folder in New Window",
         "icon": "$(empty-window)"
+      },
+      {
+        "command": "clickup.archiveProject",
+        "title": "Archive Project",
+        "icon": "$(archive)"
+      },
+      {
+        "command": "clickup.unarchiveProject",
+        "title": "Restore from Archive",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "clickup.addToFocus",
+        "title": "Add to Today's Focus",
+        "icon": "$(target)"
+      },
+      {
+        "command": "clickup.removeFromFocus",
+        "title": "Remove from Focus",
+        "icon": "$(close)"
+      },
+      {
+        "command": "clickup.clearFocus",
+        "title": "Clear All Focus",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "clickup.refreshFocus",
+        "title": "Refresh Focus",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "clickup.selectFocusList",
+        "title": "View Tasks"
       }
     ],
     "menus": {
       "view/title": [
+        {
+          "command": "clickup.clearFocus",
+          "when": "view == clickupFocus",
+          "group": "navigation@1"
+        },
+        {
+          "command": "clickup.refreshFocus",
+          "when": "view == clickupFocus",
+          "group": "navigation@2"
+        },
         {
           "command": "clickup.createProject",
           "when": "view == clickupProjects",
@@ -198,6 +246,16 @@
       ],
       "view/item/context": [
         {
+          "command": "clickup.addToFocus",
+          "when": "view == clickupProjects && viewItem =~ /project|linkedProject/",
+          "group": "inline"
+        },
+        {
+          "command": "clickup.removeFromFocus",
+          "when": "view == clickupFocus && viewItem == focusList",
+          "group": "inline"
+        },
+        {
           "command": "clickup.linkProject",
           "when": "view == clickupProjects && viewItem == project",
           "group": "inline"
@@ -215,6 +273,21 @@
         {
           "command": "clickup.showProjectDetail",
           "when": "view == clickupProjects && viewItem =~ /project|linkedProject|linkedProjectHeader/",
+          "group": "1_actions"
+        },
+        {
+          "command": "clickup.archiveProject",
+          "when": "view == clickupProjects && viewItem =~ /project|linkedProject/",
+          "group": "3_archive"
+        },
+        {
+          "command": "clickup.unarchiveProject",
+          "when": "view == clickupProjects && viewItem == archivedProject",
+          "group": "inline"
+        },
+        {
+          "command": "clickup.unarchiveProject",
+          "when": "view == clickupProjects && viewItem == archivedProject",
           "group": "1_actions"
         },
         {
